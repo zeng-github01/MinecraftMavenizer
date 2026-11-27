@@ -468,6 +468,28 @@ public class MCPLegacy {
         );
     }
 
+    private Task splitClient(Task input) {
+        return Task.named(prefix() + "splitClient",
+                Task.deps(input), () -> this.splitClient(input.execute())
+        );
+    }
+
+    private static final String[] LEGACY_IGNORE_PKG = {
+            "paulscode/",
+            "com/jcraft/",
+            "isom/",
+            "ibxm/",
+            "de/matthiasmann/twl/",
+            "org/xmlpull/",
+            "javax/xml/",
+            "com/fasterxml/",
+            "javax/ws/",
+            "org/bouncycastle/",
+            "argo/"
+    };
+
+    private static final String LEGACY_IGNORE_PKG_HASH = HashFunction.sha1().hash(String.join("\0",LEGACY_IGNORE_PKG));
+
     private static final String[] LEGACY_SPLIT_SERVER = new String[] {
         "org/bouncycastle/",
         "org/apache/",
@@ -501,6 +523,46 @@ public class MCPLegacy {
             for (ZipEntry entry; (entry = zin.getNextEntry()) != null; ) {
                 boolean filtered = false;
                 for (var filter : LEGACY_SPLIT_SERVER) {
+                    if (entry.getName().startsWith(filter)) {
+                        filtered = true;
+                        break;
+                    }
+                }
+                if (filtered)
+                    continue;
+
+                var newEntry = new ZipEntry(entry.getName());
+                if (entry.getSize() > 0)
+                    newEntry.setSize(entry.getSize());
+                newEntry.setTime(entry.getTime());
+                zout.putNextEntry(newEntry);
+                zin.transferTo(zout);
+                zout.closeEntry();
+            }
+        } catch (IOException e) {
+            return Util.sneak(e);
+        }
+
+        cache.save();
+        return output;
+    }
+
+    private File splitClient(File input) {
+        var output = new File(this.build, "client-split.jar");
+        var cache = Util.cache(output)
+                .add("input", input)
+                .addKnown("filter", LEGACY_IGNORE_PKG_HASH);
+
+        if (Mavenizer.checkCache(output, cache))
+            return output;
+
+        FileUtils.ensureParent(output);
+
+        try (var zin = new ZipInputStream(new FileInputStream(input));
+             var zout = new ZipOutputStream(new FileOutputStream(output))) {
+            for (ZipEntry entry; (entry = zin.getNextEntry()) != null; ) {
+                boolean filtered = false;
+                for (var filter : LEGACY_IGNORE_PKG) {
                     if (entry.getName().startsWith(filter)) {
                         filtered = true;
                         break;
@@ -694,7 +756,7 @@ public class MCPLegacy {
         }
 
         private Task decompile() {
-            var input = this.exceptor();
+            var input = MCPLegacy.this.splitClient(this.exceptor());
             var libraries = MCPLegacy.this.listLibraries;
             var sorts = this.writeSorts();
             return Task.named(prefix + "decompile",

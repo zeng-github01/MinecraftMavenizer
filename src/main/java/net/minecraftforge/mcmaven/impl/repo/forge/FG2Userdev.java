@@ -27,7 +27,6 @@ import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 import org.jetbrains.annotations.Nullable;
-
 import net.minecraftforge.mcmaven.impl.Mavenizer;
 import net.minecraftforge.mcmaven.impl.cache.Cache;
 import net.minecraftforge.mcmaven.impl.repo.mcpconfig.MCPLegacy;
@@ -52,7 +51,7 @@ public class FG2Userdev implements ForgeVersionCommon {
     private final FGVersion fgVersion;
     private final File data;
     private final String dataHash;
-    private final MinecraftVersion config;
+    private final @Nullable MinecraftVersion config;
     private final String mcVersion;
     private final String forgeVersion;
     private final @Nullable byte[] extraMappings;
@@ -62,6 +61,10 @@ public class FG2Userdev implements ForgeVersionCommon {
     private final Map<String, Task> extracts = new HashMap<>();
 
     FG2Userdev(File build, ForgeRepo forge, Artifact name, FGVersion fgVersion) {
+        this(build, forge, name, fgVersion, true);
+    }
+
+    FG2Userdev(File build, ForgeRepo forge, Artifact name, FGVersion fgVersion, boolean requireDevJson) {
         this.build = build;
         this.forge = forge;
         this.name = name;
@@ -75,11 +78,14 @@ public class FG2Userdev implements ForgeVersionCommon {
 
         try (var zip = new ZipFile(data)) {
             var entry = zip.getEntry("dev.json");
-            if (entry == null)
+            if (entry != null) {
+                var cfg_data = zip.getInputStream(entry).readAllBytes();
+                this.config = JsonData.minecraftVersion(cfg_data);
+            } else if (requireDevJson) {
                 throw except("Missing dev.json");
-
-            var cfg_data = zip.getInputStream(entry).readAllBytes();
-            this.config = JsonData.minecraftVersion(cfg_data);
+            }else {
+                config = null;
+            }
 
             entry = zip.getEntry("merged.srg");
             this.extraMappings = entry == null ? null : zip.getInputStream(entry).readAllBytes();
@@ -220,8 +226,10 @@ public class FG2Userdev implements ForgeVersionCommon {
         var ret = new ArrayList<Artifact>();
         // We don't support OS specific/classified libraries on these old versions because they were made before
         // Mojang supported them. So just get them all via the name like FG2 does
-        for (var lib : this.config.libraries)
-            ret.add(Artifact.from(lib.name));
+        if (this.config != null) {
+            for (var lib : this.config.libraries)
+                ret.add(Artifact.from(lib.name));
+        }
         return ret;
     }
 
@@ -233,6 +241,7 @@ public class FG2Userdev implements ForgeVersionCommon {
         return ret;
 
     }
+
     public List<ArtifactFile> getLibraryFiles() {
         var classpath = new ArrayList<ArtifactFile>();
         var seen = new HashMap<String, Artifact>();
@@ -257,7 +266,8 @@ public class FG2Userdev implements ForgeVersionCommon {
             seen.put(artifact.withVersion(null).toString(), artifact);
         }
 
-        if (this.config.inheritsFrom == null) {
+        // Add our versions before vanilla's in case we upgrade
+        if (this.config != null && this.config.inheritsFrom == null) {
             // If there is no inherits, this is before Mojang added that feature to the launcher
             // So we need to try and strip out any libraries that come from the vanilla launcher.
             for (var lib : this.config.libraries) {
@@ -267,12 +277,6 @@ public class FG2Userdev implements ForgeVersionCommon {
                     if (artifact != null)
                         classpath.add(new ArtifactFile(artifact, Util.getArtifact(cache, artifact, true)));
                 }
-            }
-        } else {
-            for (var lib : this.config.libraries) {
-                var artifact = StupidHacks.fixLegacyForgeDeps(Artifact.from(lib.name));
-                if (artifact != null)
-                    classpath.addFirst(new ArtifactFile(artifact, Util.getArtifact(cache, artifact, true))); // Add our versions before vanilla's in case we upgrade
             }
         }
 
@@ -296,7 +300,7 @@ public class FG2Userdev implements ForgeVersionCommon {
     private File extractImpl(String name) {
         var target = new File(new File(this.build, "data"), name);
         var cache = Util.cache(target)
-            .addKnown("data", dataHash);
+                .addKnown("data", dataHash);
 
         if (Mavenizer.checkCache(target, cache))
             return target;
@@ -324,19 +328,19 @@ public class FG2Userdev implements ForgeVersionCommon {
     private Task patch() {
         var input = inject();
         var patches = StupidHacks.needsPatchFixes(this.name)
-            ? fixPatches(extract("patches.zip"))
-            :            extract("patches.zip");
+                ? fixPatches(extract("patches.zip"))
+                : extract("patches.zip");
 
         return Task.named("patch",
-            Task.deps(input, patches),
-            () -> this.patch(input.execute(), patches.execute(), "patched")
+                Task.deps(input, patches),
+                () -> this.patch(input.execute(), patches.execute(), "patched")
         );
     }
 
     private Task fixPatches(Task base) {
         var output = new File(this.build, "fixed-patches.zip");
         return Task.named("fix-patches", Task.deps(base), () ->
-            StupidHacks.fixPatches(this.name, base.execute(), output)
+                StupidHacks.fixPatches(this.name, base.execute(), output)
         );
     }
 
@@ -345,10 +349,9 @@ public class FG2Userdev implements ForgeVersionCommon {
         var rejects = new File(this.build, name + "-rejects.jar");
 
         var cache = Util.cache(output)
-            .add("input", input)
-            .add("patches", patches)
-            .addKnown("fg", this.fgVersion.name())
-            ;
+                .add("input", input)
+                .add("patches", patches)
+                .addKnown("fg", this.fgVersion.name());
 
         if (Mavenizer.checkCache(output, cache))
             return output;
@@ -370,15 +373,15 @@ public class FG2Userdev implements ForgeVersionCommon {
 
         // Gather all of our patches
         try (ZipInputStream zin = new ZipInputStream(new FileInputStream(patchesArchive))) {
-            for (ZipEntry entry; (entry = zin.getNextEntry()) != null;) {
+            for (ZipEntry entry; (entry = zin.getNextEntry()) != null; ) {
                 String name = entry.getName();
                 if (!name.endsWith(".patch"))
                     continue;
 
                 var filename = name.substring(0, name.length() - 6);
                 var patch = ContextualPatch.create(zin)
-                    .setAccessC14N(true)
-                    .setMaxFuzz(2);
+                        .setAccessC14N(true)
+                        .setMaxFuzz(2);
 
                 patches.put(filename, patch);
             }
@@ -390,7 +393,7 @@ public class FG2Userdev implements ForgeVersionCommon {
         // Apply them
         try (var zin = new ZipInputStream(new FileInputStream(input));
              var zout = new ZipOutputStream(new FileOutputStream(output))
-         ) {
+        ) {
             for (ZipEntry entry; (entry = zin.getNextEntry()) != null; ) {
                 var name = entry.getName();
                 var patch = patches.get(name);
@@ -417,7 +420,7 @@ public class FG2Userdev implements ForgeVersionCommon {
 
                         failure = result.getFailure();
                     } else {
-                        for (var itr = ctx.getData().iterator(); itr.hasNext();) {
+                        for (var itr = ctx.getData().iterator(); itr.hasNext(); ) {
                             var line = itr.next();
                             zout.write(line.getBytes(StandardCharsets.UTF_8));
                             if (itr.hasNext())
@@ -440,17 +443,17 @@ public class FG2Userdev implements ForgeVersionCommon {
         var sources = extract("sources.zip");
         var resources = extract("resources.zip");
         return Task.named("inject",
-            Task.deps(input, sources, resources),
-            () -> this.inject(input.execute(), sources.execute(), resources.execute())
+                Task.deps(input, sources, resources),
+                () -> this.inject(input.execute(), sources.execute(), resources.execute())
         );
     }
 
     private File inject(File input, File sources, File resources) {
         var output = new File(this.build, "injected.jar");
         var cache = Util.cache(output)
-            .add("input", input)
-            .add("sources", sources)
-            .add("resources", resources);
+                .add("input", input)
+                .add("sources", sources)
+                .add("resources", resources);
 
         if (Mavenizer.checkCache(output, cache))
             return output;
@@ -468,15 +471,15 @@ public class FG2Userdev implements ForgeVersionCommon {
         var fml = extract("src/main/resources/fml_at.cfg");
         var forge = extract("src/main/resources/forge_at.cfg");
         return Task.named("merge-ats",
-            Task.deps(fml, forge), () -> this.mergeAts(fml.execute(), forge.execute())
+                Task.deps(fml, forge), () -> this.mergeAts(fml.execute(), forge.execute())
         );
     }
 
     private File mergeAts(File fml, File forge) {
         var output = new File(this.build, "merged-at.cfg");
         var cache = Util.cache(output)
-            .add("fml", fml)
-            .add("forge", forge);
+                .add("fml", fml)
+                .add("forge", forge);
 
         if (Mavenizer.checkCache(output, cache))
             return output;
@@ -495,22 +498,22 @@ public class FG2Userdev implements ForgeVersionCommon {
     private Task injectLegacy() {
         var input = this.mcpChild.getFinalStep();
         return Task.named("inject",
-            Task.deps(input),
-            () -> this.injectLegacy(input.execute())
+                Task.deps(input),
+                () -> this.injectLegacy(input.execute())
         );
     }
 
     private File injectLegacy(File input) {
         var output = new File(this.build, "injected.jar");
         var cache = Util.cache(output)
-            .add("input", input)
-            .addKnown("data", this.dataHash);
+                .add("input", input)
+                .addKnown("data", this.dataHash);
 
         if (Mavenizer.checkCache(output, cache))
             return output;
 
         FileUtils.ensureParent(output);
-        try(var out = new ZipOutputStream(new FileOutputStream(output))) {
+        try (var out = new ZipOutputStream(new FileOutputStream(output))) {
             var seen = new HashSet<String>();
             try (var zin = new ZipInputStream(new FileInputStream(input))) {
                 for (ZipEntry entry = null; (entry = zin.getNextEntry()) != null; ) {
@@ -551,7 +554,7 @@ public class FG2Userdev implements ForgeVersionCommon {
         var base = injectLegacy();
         var patches = extract("fmlpatches.zip");
         return Task.named("patch-fml",
-            Task.deps(base, patches), () -> this.patch(base.execute(), patches.execute(), "patched-fml")
+                Task.deps(base, patches), () -> this.patch(base.execute(), patches.execute(), "patched-fml")
         );
     }
 
@@ -559,22 +562,22 @@ public class FG2Userdev implements ForgeVersionCommon {
         var base = patchFml();
         var patches = extract("forgepatches.zip");
         return Task.named("patch",
-            Task.deps(base, patches), () -> this.patch(base.execute(), patches.execute(), "patched")
+                Task.deps(base, patches), () -> this.patch(base.execute(), patches.execute(), "patched")
         );
     }
 
     private Task rename() {
         var input = patchFml();
         return Task.named("rename",
-            Task.deps(input), () -> this.rename(input.execute())
+                Task.deps(input), () -> this.rename(input.execute())
         );
     }
 
     private File rename(File input) {
         var output = new File(this.build, "renamed.jar");
         var cache = Util.cache(output)
-            .add("input", input)
-            .addKnown("mappings", this.dataHash);
+                .add("input", input)
+                .addKnown("mappings", this.dataHash);
 
         if (Mavenizer.checkCache(output, cache))
             return output;
@@ -592,7 +595,7 @@ public class FG2Userdev implements ForgeVersionCommon {
         var base = rename();
         var patches = extract("forgepatches.zip");
         return Task.named("patch",
-            Task.deps(base, patches), () -> this.patch(base.execute(), patches.execute(), "patched")
+                Task.deps(base, patches), () -> this.patch(base.execute(), patches.execute(), "patched")
         );
     }
 
@@ -604,15 +607,15 @@ public class FG2Userdev implements ForgeVersionCommon {
             return input;
 
         return Task.named("javadocs",
-            Task.deps(input), () -> this.javadocs(input.execute())
+                Task.deps(input), () -> this.javadocs(input.execute())
         );
     }
 
     private File javadocs(File input) {
         var output = new File(this.build, "patched-javadocs.jar");
         var cache = Util.cache(output)
-            .add("input", input)
-            .addKnown("mappings", this.dataHash);
+                .add("input", input)
+                .addKnown("mappings", this.dataHash);
 
         if (Mavenizer.checkCache(output, cache))
             return output;
@@ -631,18 +634,18 @@ public class FG2Userdev implements ForgeVersionCommon {
 
         // Use LinkedHashMap to keep things stable
         var serverEnv = new LinkedHashMap<String, String>();
-        serverEnv.put("MCP_TO_SRG",    "{mcp_to_srg}");
-        serverEnv.put("mainClass",     "net.minecraft.launchwrapper.Launch");
-        serverEnv.put("MCP_MAPPINGS",  "{mcp_mappings}");
+        serverEnv.put("MCP_TO_SRG", "{mcp_to_srg}");
+        serverEnv.put("mainClass", "net.minecraft.launchwrapper.Launch");
+        serverEnv.put("MCP_MAPPINGS", "{mcp_mappings}");
         serverEnv.put("FORGE_VERSION", this.getForgeVersion());
-        serverEnv.put("FORGE_GROUP",   "net.minecraftforge");
-        serverEnv.put("MC_VERSION",    this.getMinecraftVersion());
-        serverEnv.put("tweakClass",    prefix + "fml.common.launcher.FMLServerTweaker");
+        serverEnv.put("FORGE_GROUP", "net.minecraftforge");
+        serverEnv.put("MC_VERSION", this.getMinecraftVersion());
+        serverEnv.put("tweakClass", prefix + "fml.common.launcher.FMLServerTweaker");
 
         var clientEnv = new LinkedHashMap<>(serverEnv);
-        clientEnv.put("tweakClass",       prefix + "fml.common.launcher.FMLTweaker");
-        clientEnv.put("assetIndex",       "{asset_index}");
-        clientEnv.put("assetDirectory",   "{assets_root}");
+        clientEnv.put("tweakClass", prefix + "fml.common.launcher.FMLTweaker");
+        clientEnv.put("assetIndex", "{asset_index}");
+        clientEnv.put("assetDirectory", "{assets_root}");
         clientEnv.put("nativesDirectory", "{natives}");
 
         var ret = new LinkedHashMap<String, RunConfig>();
